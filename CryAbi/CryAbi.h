@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <cstring>
 
-// Recovered for the exact June 2011 x64 binaries identified in ../evidence/manifest.json.
+// Recovered for the exact June 2011 x64 binaries identified in outputs/evidence/manifest.json.
 // These are views of engine-owned objects, NOT replacement C++ implementations.
 // Unknown virtual slots are deliberately not declared as fake virtual methods.
 namespace cry2 {
@@ -32,7 +32,7 @@ struct SSystemInitParams {
     bool bEditor;                     // 0xA40
     bool bPreview;                    // 0xA41: candidate name
     bool bTestMode;                   // 0xA42: candidate name
-    bool bDedicatedServer;            // 0xA43
+    bool bServer;                     // 0xA43: CSystem+0x6F5
     bool bExecuteCommandLine;         // 0xA44: default true; Init calls system +0x4A8
     std::uint8_t unknownFlags[10];     // 0xA45..0xA4E: all default zero
     std::uint8_t alignment_A4F;
@@ -55,6 +55,7 @@ static_assert(offsetof(SSystemInitParams, szUserPath) == 0x840, "ABI");
 static_assert(offsetof(SSystemInitParams, szBinariesDir) == 0x940, "ABI");
 static_assert(offsetof(SSystemInitParams, bEditor) == 0xA40, "ABI");
 static_assert(offsetof(SSystemInitParams, bExecuteCommandLine) == 0xA44, "ABI");
+static_assert(offsetof(SSystemInitParams, bServer) == 0xA43, "ABI");
 static_assert(offsetof(SSystemInitParams, pSystem) == 0xA50, "ABI");
 static_assert(offsetof(SSystemInitParams, pCheckFunc) == 0xA58, "ABI");
 static_assert(offsetof(SSystemInitParams, pProtectedFunctions) == 0xA60, "ABI");
@@ -69,6 +70,8 @@ struct ISystem {
     // vtable +0x008, function RVA 0x1A0720; engine-owned lifetime.
     void Release() { Slot<void(*)(ISystem*)>(this, 1)(this); }
     IConsole* GetIConsole() { return Slot<IConsole*(*)(ISystem*)>(this, 59)(this); }
+    void* GetIHardwareMouse() { return Slot<void*(*)(ISystem*)>(this, 35)(this); }
+    void* GetIRenderer() { return Slot<void*(*)(ISystem*)>(this, 68)(this); }
 };
 
 struct IGame {

@@ -7,15 +7,30 @@
 #include <string>
 #include <vector>
 #include <bcrypt.h>
-#include "CryEngineAbi.h"
+#include "CryAbi.h"
+
+#ifdef CRY_DEDICATED_SERVER
+static constexpr bool dedicatedServer = true;
+static constexpr const char* engineLogName = "Server.log";
+#else
+static constexpr bool dedicatedServer = false;
+static constexpr const char* engineLogName = "Game.log";
+#endif
 
 // Editor.exe's manifest supplies the activation context used by these 2011 DLLs.
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.VC90.CRT' version='9.0.21022.8' processorArchitecture='amd64' publicKeyToken='1fc8b3b9a1e18e3b'\"")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "bcrypt.lib")
 
-static HANDLE launcherLog = INVALID_HANDLE_VALUE;
+#if defined(_DEBUG) && !defined(CRY_DEDICATED_SERVER)
+#define CRY_LAUNCHER_LOGGING 1
+#else
+#define CRY_LAUNCHER_LOGGING 0
+#endif
+
 alignas(8) static volatile LONG64 movieTraversalGuardHits = 0;
+#if CRY_LAUNCHER_LOGGING
+static HANDLE launcherLog = INVALID_HANDLE_VALUE;
 static bool OpenLauncherLog(const std::wstring& path) {
     // This process owns writing. Readers may open the log; other writers and
     // delete/rename access are excluded while the launcher holds this handle.
@@ -40,12 +55,10 @@ static void Log(const wchar_t* format, ...) {
         WriteFile(launcherLog, utf8, static_cast<DWORD>(count - 1), &written, nullptr);
         FlushFileBuffers(launcherLog);
     }
-    // Mirror the same timestamped line to the console, including early failures
-    // where the destination log cannot be opened.
-    HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (count > 0 && console && console != INVALID_HANDLE_VALUE)
-        WriteFile(console, utf8, static_cast<DWORD>(count - 1), &written, nullptr);
 }
+#else
+static void Log(const wchar_t*, ...) {}
+#endif
 static void Fail(const wchar_t* stage) {
     DWORD error = GetLastError();
     Log(L"%ls failed (Windows error %lu).", stage, error);
@@ -95,6 +108,49 @@ static bool MatchesBuild(const std::wstring& path, const wchar_t* expectedHash) 
     std::wstring hash;
     for (UCHAR value : digest) { hash += digits[value >> 4]; hash += digits[value & 15]; }
     return hash == expectedHash;
+}
+static bool ApplyDedicatedGameCompatibility(HMODULE module, const std::wstring& path) {
+    // This SDK profile build unconditionally calls CryFatalError in dedicated
+    // mode after logging its build flavor. It does not inspect the host EXE.
+    // Retain dedicated mode and the dedicated initialization that follows it.
+    if (!MatchesBuild(path, L"4e51aea15e679066bc8cb3be2d29bc61156dff99ac78977036f313bd568f7331")) return false;
+    auto site = reinterpret_cast<UCHAR*>(module) + 0x151BC0;
+    const UCHAR expected[] = {0xE8,0xEB,0x13,0xEB,0xFF};
+    if (std::memcmp(site, expected, sizeof(expected)) != 0) return false;
+    // Startup's multiplayer LEVEL_LOAD_START callback calls IGame::Init(nullptr)
+    // on the already initialized game, clearing its framework pointer. Preserve
+    // the rest of the event, including the game's separate level-load listener.
+    auto repeatInit = reinterpret_cast<UCHAR*>(module) + 0x486B;
+    const UCHAR repeatExpected[] = {0xFF,0x50,0x08};
+    if (std::memcmp(repeatInit, repeatExpected, sizeof(repeatExpected)) != 0) return false;
+    DWORD oldProtection = 0;
+    if (!VirtualProtect(site, sizeof(expected), PAGE_EXECUTE_READWRITE, &oldProtection)) return false;
+    std::memset(site, 0x90, sizeof(expected));
+    DWORD ignored = 0;
+    bool restored = VirtualProtect(site, sizeof(expected), oldProtection, &ignored) != FALSE;
+    bool flushed = FlushInstructionCache(GetCurrentProcess(), site, sizeof(expected)) != FALSE;
+    if (!restored || !flushed) return false;
+    if (!VirtualProtect(repeatInit, sizeof(repeatExpected), PAGE_EXECUTE_READWRITE, &oldProtection)) return false;
+    std::memset(repeatInit, 0x90, sizeof(repeatExpected));
+    restored = VirtualProtect(repeatInit, sizeof(repeatExpected), oldProtection, &ignored) != FALSE;
+    flushed = FlushInstructionCache(GetCurrentProcess(), repeatInit, sizeof(repeatExpected)) != FALSE;
+    return restored && flushed;
+}
+static bool ApplyDedicatedSystemCompatibility(HMODULE module, const std::wstring& path) {
+    // Keep the mouse interface, but use its existing no-texture constructor
+    // path: a NULL renderer has no cursor texture to retain through shutdown.
+    if (!MatchesBuild(path, L"bacc02298962e54b5051516b0df00b02f168079a2b27fb7aafb754e7d8a80694")) return false;
+    auto site = reinterpret_cast<UCHAR*>(module) + 0x3A13D;
+    const UCHAR expected[] = {0x74,0x32};
+    const UCHAR branch[] = {0xEB,0x32};
+    if (std::memcmp(site, expected, sizeof(expected)) != 0) return false;
+    DWORD oldProtection = 0;
+    if (!VirtualProtect(site, sizeof(branch), PAGE_EXECUTE_READWRITE, &oldProtection)) return false;
+    std::memcpy(site, branch, sizeof(branch));
+    DWORD ignored = 0;
+    bool restored = VirtualProtect(site, sizeof(branch), oldProtection, &ignored) != FALSE;
+    bool flushed = FlushInstructionCache(GetCurrentProcess(), site, sizeof(branch)) != FALSE;
+    return restored && flushed;
 }
 static bool ApplyLevelLoadingCompatibility(HMODULE module, const std::wstring& path) {
     struct Patch {
@@ -214,14 +270,38 @@ static int RunGameLoop(const cry2::GameRefStorage& gameReference, cry2::ISystem*
     // multiplayer-only engine teardown (Update) and a data-address call (Run).
     // Neither wrapper is needed to update the game's framework/network normally.
     if (auto console = system->GetIConsole()) console->ExecuteString("exec autoexec.cfg");
-    // Resource 105 supplies the cursor image; the engine's mouse/UI system owns
-    // its visibility. Do not add a host ShowCursor count that survives cutscenes.
+    if constexpr (dedicatedServer) {
+        // The engine/server console owns its window thread. Keep framework,
+        // networking and server scheduling in the real IGame::Update path.
+        for (;;) {
+            auto game = gameReference.Get();
+            if (!game || !game->Update(true, 0)) return 0;
+        }
+    } else {
+    // CGameStartup::Run (RVA 0x9716..0x9725) releases the initial mouse
+    // visibility reference. Preserve that step when replacing its broken loop.
+    // Menus/cutscenes retain their own references; never reset their counter.
+    if (void* mouse = system->GetIHardwareMouse()) {
+        cry2::Slot<void(*)(void*)>(mouse, 9)(mouse);
+        Log(L"Released startup hardware-mouse visibility reference.");
+    }
     bool focusInitialized = false;
     bool previousFocus = false;
+    int previousFullscreen = -1;
+    bool pumpReported = false;
     LONG64 reportedGuardHits = 0;
     MSG message{};
     for (;;) {
-        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+        // Match CGameStartup::Run's renderer Query(10) branch. In threaded
+        // rendering the renderer owns the window and pumps its messages.
+        void* renderer = system->GetIRenderer();
+        bool rendererPumps = renderer && cry2::Slot<void*(*)(void*, int, int)>
+            (renderer, 178)(renderer, 10, 0) != nullptr;
+        if (!pumpReported) {
+            Log(L"Window messages: %ls.", rendererPumps ? L"engine renderer pump" : L"launcher fallback pump");
+            pumpReported = true;
+        }
+        while (!rendererPumps && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             if (message.message == WM_QUIT) return 0;
             TranslateMessage(&message);
             DispatchMessageW(&message);
@@ -229,12 +309,36 @@ static int RunGameLoop(const cry2::GameRefStorage& gameReference, cry2::ISystem*
         DWORD foregroundProcess = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &foregroundProcess);
         bool focused = foregroundProcess == GetCurrentProcessId();
-        if (focusInitialized && focused != previousFocus) {
+        if (renderer) {
+            HWND gameWindow = cry2::Slot<HWND(*)(void*)>(renderer, 245)(renderer);
+            if (gameWindow) focused = GetForegroundWindow() == gameWindow;
+        }
+        if (!focusInitialized || focused != previousFocus) {
             void* dispatcher = cry2::Slot<void*(*)(cry2::ISystem*)>(system, 63)(system);
             if (dispatcher) {
                 // Same focus system event and vtable dispatch used by startup Update.
                 cry2::Slot<void(*)(void*, int, std::uintptr_t, std::uintptr_t)>
                     (dispatcher, 3)(dispatcher, 10, focused ? 1 : 0, 0);
+                // Hardware mouse listens to activation (13), separately from
+                // focus (10). Its lost-focus reference is internally balanced.
+                cry2::Slot<void(*)(void*, int, std::uintptr_t, std::uintptr_t)>
+                    (dispatcher, 3)(dispatcher, 13, focused ? 1 : 0, 0);
+            }
+            Log(L"Game window focus: %ls.", focused ? L"active" : L"inactive");
+        }
+        // Preserve startup Update's fullscreen-change notification (event 28)
+        // without replacing the engine's existing CVar callback.
+        if (auto console = system->GetIConsole()) {
+            void* cvar = cry2::Slot<void*(*)(void*, const char*)>(console, 21)(console, "r_Fullscreen");
+            if (cvar) {
+                int fullscreen = cry2::Slot<int(*)(void*)>(cvar, 2)(cvar);
+                if (fullscreen != previousFullscreen) {
+                    void* dispatcher = cry2::Slot<void*(*)(cry2::ISystem*)>(system, 63)(system);
+                    if (dispatcher) cry2::Slot<void(*)(void*, int, std::uintptr_t, std::uintptr_t)>
+                        (dispatcher, 3)(dispatcher, 28, fullscreen, 0);
+                    previousFullscreen = fullscreen;
+                    Log(L"Fullscreen state: %d; engine confinement notified.", fullscreen);
+                }
             }
         }
         previousFocus = focused;
@@ -247,10 +351,15 @@ static int RunGameLoop(const cry2::GameRefStorage& gameReference, cry2::ISystem*
             reportedGuardHits = hits;
         }
     }
+    }
 }
-int wmain() {
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     struct LogCloser {
-        ~LogCloser() { if (launcherLog != INVALID_HANDLE_VALUE) CloseHandle(launcherLog); }
+        ~LogCloser() {
+#if CRY_LAUNCHER_LOGGING
+            if (launcherLog != INVALID_HANDLE_VALUE) CloseHandle(launcherLog);
+#endif
+        }
     } logCloser;
     wchar_t executable[32768];
     DWORD executableLength = GetModuleFileNameW(nullptr, executable, 32768);
@@ -270,7 +379,9 @@ int wmain() {
         ++commandTail;
     }
     while (*commandTail == L' ' || *commandTail == L'\t') ++commandTail;
-    const std::wstring engineArgs(commandTail);
+    const std::wstring engineArgs = dedicatedServer
+        ? std::wstring(L"\"") + executable + L"\" -dedicated " + commandTail
+        : std::wstring(commandTail);
     wchar_t absolute[32768];
     DWORD n = GetFullPathNameW(bin.c_str(), 32768, absolute, nullptr);
     if (!n || n >= 32768) { Fail(L"Resolve Bin64"); return 2; }
@@ -279,8 +390,10 @@ int wmain() {
     const auto split = bin.find_last_of(L"\\/");
     if (split == std::wstring::npos) { Log(L"Bin64 path has no parent directory."); return 2; }
     std::wstring root = bin.substr(0, split);
-    if (!OpenLauncherLog(root + L"\\Launcher.log")) { Fail(L"Create Launcher.log"); return 4; }
-    Log(L"Launcher started.");
+#if CRY_LAUNCHER_LOGGING
+    if (!OpenLauncherLog(root + L"\\Launcher.log")) { Fail(L"Create launcher log"); return 4; }
+#endif
+    Log(L"Launcher started; dedicated=%d.", dedicatedServer);
     DWORD contentAttributes = GetFileAttributesW((root + L"\\gamecrysis2").c_str());
     if (contentAttributes == INVALID_FILE_ATTRIBUTES || !(contentAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
         Log(L"Expected gamecrysis2 beside Bin64: %ls\\gamecrysis2", root.c_str());
@@ -299,12 +412,15 @@ int wmain() {
                 sizeof(cry2::SSystemInitParams), offsetof(cry2::SSystemInitParams, pSystem),
                 offsetof(cry2::SSystemInitParams, sLogFileName));
     if (!valid) return 3;
-    HCURSOR defaultCursor = LoadCursorW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(105));
-    if (!defaultCursor) { Fail(L"Load default cursor resource 105"); return 4; }
-    Log(L"Default cursor resource 105: loaded.");
+    if constexpr (!dedicatedServer) {
+        HCURSOR defaultCursor = LoadCursorW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(105));
+        if (!defaultCursor) { Fail(L"Load default cursor resource 105"); return 4; }
+        Log(L"Default cursor resource 105: loaded.");
+    }
     cry2::SSystemInitParams params;
     params.hInstance = GetModuleHandleW(nullptr);
-    params.sLogFileName = "Game.log";
+    params.bServer = dedicatedServer;
+    params.sLogFileName = engineLogName;
     if (!Narrow(engineArgs, params.szSystemCmdLine, sizeof(params.szSystemCmdLine)) ||
         !Narrow(bin, params.szBinariesDir, sizeof(params.szBinariesDir))) {
         Log(L"Arguments or Bin64 path exceed the engine's ANSI buffers or contain unrepresentable characters."); return 4;
@@ -315,26 +431,48 @@ int wmain() {
     // System first: initializes module globals and allocator before game factory use.
     HMODULE systemDll = LoadLibraryW((bin + L"\\CrySystem.dll").c_str());
     if (!systemDll) { Fail(L"Load CrySystem"); return 5; }
+    if constexpr (dedicatedServer) {
+        if (!ApplyDedicatedSystemCompatibility(systemDll, bin + L"\\CrySystem.dll")) return 5;
+    }
     auto createSystem = reinterpret_cast<cry2::CreateSystemInterfaceFn>(
         GetProcAddress(systemDll, "CreateSystemInterface"));
     if (!createSystem) { Fail(L"Resolve CreateSystemInterface"); return 5; }
     Log(L"Calling CreateSystemInterface...");
-    params.pSystem = createSystem(params);
+    // In this build the -dedicated parser initializes both the server flag and
+    // the global dedicated flag only when bServer was initially false. Use its
+    // native transition for system creation; pass bServer=true to game startup.
+    cry2::SSystemInitParams systemParams = params;
+    if constexpr (dedicatedServer) systemParams.bServer = false;
+    params.pSystem = createSystem(systemParams);
     if (!params.pSystem) { Log(L"System initialization failed. See engine log."); return 6; }
+    if constexpr (dedicatedServer) {
+        if (GetConsoleWindow()) SetConsoleTitleW(L"Dedicated Server");
+    }
+    Log(L"Engine system created; bServer=%d; requested engine log=%hs.", params.bServer, engineLogName);
     const std::wstring actionPath = bin + L"\\CryAction.dll";
     HMODULE actionDll = LoadLibraryW(actionPath.c_str());
     if (!actionDll) { Fail(L"Load CryAction"); params.pSystem->Release(); return 7; }
     if (!ApplyLevelLoadingCompatibility(actionDll, actionPath)) {
         params.pSystem->Release(); return 7;
     }
+    if constexpr (!dedicatedServer) {
     const std::wstring moviePath = bin + L"\\CryMovie.dll";
     HMODULE movieDll = LoadLibraryW(moviePath.c_str());
     if (!movieDll) { Fail(L"Load CryMovie"); params.pSystem->Release(); return 7; }
     if (!ApplyMovieTraversalCompatibility(movieDll, moviePath)) {
         params.pSystem->Release(); return 7;
     }
-    HMODULE gameDll = LoadLibraryW((bin + L"\\CryGameCrysis2.dll").c_str());
+    }
+    const std::wstring gamePath = bin + L"\\CryGameCrysis2.dll";
+    HMODULE gameDll = LoadLibraryW(gamePath.c_str());
     if (!gameDll) { Fail(L"Load CryGameCrysis2"); params.pSystem->Release(); return 7; }
+    if constexpr (dedicatedServer) {
+        if (!ApplyDedicatedGameCompatibility(gameDll, gamePath)) { params.pSystem->Release(); return 7; }
+    }
+    auto initGameModule = reinterpret_cast<void(*)(cry2::ISystem*, const char*)>(
+        GetProcAddress(gameDll, "ModuleInitISystem"));
+    if (!initGameModule) { Fail(L"Resolve game ModuleInitISystem"); params.pSystem->Release(); return 7; }
+    initGameModule(params.pSystem, "CryGame");
     auto createStartup = reinterpret_cast<cry2::CreateGameStartup2Fn>(
         GetProcAddress(gameDll, "CreateGameStartup2"));
     if (!createStartup) { Fail(L"Resolve CreateGameStartup2"); params.pSystem->Release(); return 7; }
@@ -344,7 +482,7 @@ int wmain() {
     cry2::GameRefStorage liveGame{};
     cry2::IGame* game = startup->Init(params, &liveGame);
     if (!game) {
-        Log(L"Game initialization failed. See Game.log.");
+        Log(L"Game initialization failed. See %hs.", engineLogName);
         startup->Shutdown(); return 9;
     }
     Log(L"Initialization succeeded; entering launcher message loop / IGame::Update.");

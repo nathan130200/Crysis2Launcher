@@ -1,2 +1,9 @@
-// CryGameCrysis2.dll's cursor handler loads resource 0x69 from the host EXE.
-105 CURSOR "arrow.cur"
+#include "resources.h"
+
+IDI_ICON ICON "GameIcon.ico"
+
+IDC_CURSOR_AMBER CURSOR "res/CursorAmber.cur"
+IDC_CURSOR_BLUE  CURSOR "res/CursorBlue.cur"
+IDC_CURSOR_GREEN CURSOR "res/CursorGreen.cur"
+IDC_CURSOR_RED   CURSOR "res/CursorRed.cur"
+IDC_CURSOR_WHITE CURSOR "res/CursorWhite.cur"
